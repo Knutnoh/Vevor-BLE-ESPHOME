@@ -471,7 +471,7 @@ sensor:
         float raumtemp = (x[10] == 1) ? ((int) x[11] - 22 - 32) / 1.8f : (float) ((int) x[11] - 30);
         uint8_t schalentemp = x[13];
         
-        const char* zustand_namen[] = {"Bereit", "Aufwärmen", "Selbsttest", "Zündung", "Heizen", "Herunterfahren"};
+        const char* zustand_namen[] = {"Bereit", "Aufwärmen", "Selbsttest", "Zündung", "Heizen"};
         // 0 = aus, 1 = heizt, 2 = Abkühlen, 4 = Lüften, 6 = Standby
         const bool ist_aus = (strom == 0x00 || strom == 0x06);
         const char* strom_status = ist_aus ? "AUS" : (strom == 0x01) ? "EIN" : (strom == 0x04) ? "Lüften" : "Kühlphase";
@@ -481,8 +481,9 @@ sensor:
         
         ESP_LOGW("BLE", "Strom: %s (%d) | Modus: %d | Ziel/Fehler: %d", strom_status, strom, modus_flag, ziel);
         
-        // Betriebszustand 5 = Herunterfahren zählt nicht mehr als "läuft"
-        id(heizung_zustand) = ist_aus ? 0 : (strom == 0x01 && betrieb_zustand != 5) ? 1 : 2;
+        // Nur Byte 4 entscheidet: Beim Ausschalten wechselt es sofort auf Abkühlen.
+        // (Byte 7 = 5 tritt auch bei voll brennender Heizung auf.)
+        id(heizung_zustand) = ist_aus ? 0 : (strom == 0x01) ? 1 : 2;
         id(letzter_empfang) = millis();
         id(daten_gueltig) = true;
         id(daten_aktuell).publish_state(true);
@@ -513,7 +514,7 @@ sensor:
         id(schalentemperatur).publish_state(schalentemp);
         
         std::string status_text = strom_status;
-        if (strom == 0x01 && betrieb_zustand < 6) {
+        if (strom == 0x01 && betrieb_zustand < 5) {
           status_text = status_text + " - " + zustand_namen[betrieb_zustand];
         }
         id(heizung_status_text).publish_state(status_text);
