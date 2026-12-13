@@ -35,6 +35,23 @@ Dadurch ist die Lösung flexibler und auch für verschiedene Modellvarianten der
   - Schalentemperatur  
   - Batteriespannung  
   - Zielwert  
+  - Fehlercode (E2 bis E10, CO-Alarm)  
+  - Daten aktuell (Verbindung zur Heizung)  
+
+---
+
+## Sicheres Schalten
+
+Die Heizung kennt für Ein und Aus nur **einen Umschaltbefehl**. Deshalb gilt:
+
+- Gesendet wird nur, wenn der gemeldete Zustand vom gewünschten abweicht. Ohne Bestätigung wird bis zu dreimal gesendet.
+- Während Abkühlen oder Lüften wird "Ein" abgelehnt.
+- Ein Neustart des ESP schaltet die Heizung nicht.
+- Kommt 30 s lang nichts von der Heizung, stehen die Werte auf unbekannt, und Temperatur- und Stufenbefehle sind gesperrt.
+
+⚠️ Das ist keine Sicherheitseinrichtung. Die Heizung verbrennt Kraftstoff: CO-Melder verwenden und nicht unbeaufsichtigt betreiben, wo das gefährlich ist. Nutzung auf eigene Gefahr.
+
+Die Zuordnung der Raumtemperatur und der Fehlercodes stammt aus [homeassistant-diesel-heater](https://github.com/Spettacolo83/homeassistant-diesel-heater) (MIT).
 
 ---
 

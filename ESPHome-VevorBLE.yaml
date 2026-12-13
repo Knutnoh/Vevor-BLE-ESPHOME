@@ -96,9 +96,35 @@ globals:
   - id: letzter_befehl_zeit
     type: unsigned long
     initial_value: '0'
+  # true, solange aktuelle Werte von der Heizung vorliegen
+  - id: daten_gueltig
+    type: bool
+    initial_value: 'false'
+  - id: letzter_empfang
+    type: uint32_t
+    initial_value: '0'
+  # zuletzt gemeldeter Zustand: 0 = aus, 1 = läuft, 2 = Abkühlen/Herunterfahren
+  - id: heizung_zustand
+    type: int
+    initial_value: '0'
+  # wann zuletzt der Ein/Aus-Umschaltbefehl gesendet wurde
+  - id: power_gesendet
+    type: uint32_t
+    initial_value: '0'
+  - id: power_versuche
+    type: int
+    initial_value: '0'
+  - id: power_senden
+    type: bool
+    initial_value: 'false'
+  - id: power_ziel
+    type: bool
+    initial_value: 'false'
 
 script:
   - id: send_command_safe
+    mode: queued        # Befehle nacheinander senden, keiner geht verloren
+    max_runs: 10
     parameters:
       cmd: int
     then:
@@ -109,6 +135,7 @@ script:
           service_uuid: ${service_uuid}
           characteristic_uuid: ${char_fff2_uuid}
           value: !lambda |-
+            if (cmd == 0xA1) id(power_gesendet) = millis();
             uint8_t checksum = 0xBA + 0xAB + 0x04 + 0xBB + cmd;
             return {0xBA, 0xAB, 0x04, 0xBB, (uint8_t)cmd, 0x00, 0x00, checksum};
       - delay: 500ms
@@ -122,7 +149,85 @@ script:
           id(command_aktiv) = false;
           id(letzter_befehl_zeit) = millis();
 
+  # Ein/Aus: 0xA1 ist ein Umschaltbefehl. Deshalb nur senden, wenn der
+  # gemeldete Zustand abweicht, und auf die Bestätigung warten.
+  # "restart": Es gilt immer der zuletzt gewünschte Zustand.
+  - id: heizung_schalten
+    mode: restart
+    parameters:
+      ein: bool
+    then:
+      - lambda: 'id(power_versuche) = 0;'
+      - repeat:
+          count: 4      # höchstens 3x senden, beim 4. Durchlauf nur noch prüfen
+          then:
+            - script.wait: send_command_safe
+            # Aktuelle Werte abwarten. Ist noch ein Umschaltbefehl unbestätigt,
+            # bis zu 15 s auf dessen Wirkung warten, sonst würde doppelt geschaltet.
+            - wait_until:
+                condition:
+                  lambda: |-
+                    const bool offen = id(power_gesendet) != 0 && millis() - id(power_gesendet) < 15000 &&
+                        (id(power_ziel) ? id(heizung_zustand) != 1 : id(heizung_zustand) == 1);
+                    return !offen && id(daten_gueltig) && millis() - id(letzter_empfang) < 7000 &&
+                        (id(power_gesendet) == 0 || (int32_t)(id(letzter_empfang) - id(power_gesendet)) > 3000);
+                timeout: 20s
+            - lambda: |-
+                const bool frisch = id(daten_gueltig) && millis() - id(letzter_empfang) < 7000 &&
+                    (id(power_gesendet) == 0 || (int32_t)(id(letzter_empfang) - id(power_gesendet)) > 3000);
+                const bool erreicht = ein ? id(heizung_zustand) == 1 : id(heizung_zustand) != 1;
+                id(power_senden) = false;
+                if (!frisch) {
+                  ESP_LOGW("Schalten", "Keine aktuellen Werte der Heizung - nichts gesendet");
+                } else if (erreicht) {
+                  ESP_LOGI("Schalten", "Heizung ist %s", ein ? "an" : "aus bzw. faehrt herunter");
+                } else if (ein && id(heizung_zustand) == 2) {
+                  ESP_LOGW("Schalten", "Heizung kuehlt ab oder lueftet - nicht eingeschaltet");
+                } else if (id(power_versuche) >= 3) {
+                  ESP_LOGE("Schalten", "Keine Bestaetigung nach 3 Versuchen");
+                } else {
+                  id(power_senden) = true;
+                  id(power_versuche) += 1;
+                  id(power_ziel) = ein;
+                }
+            - if:
+                condition:
+                  lambda: 'return !id(power_senden);'
+                then:
+                  # Schalter auf den gemeldeten Zustand setzen
+                  - lambda: 'id(heizung_schalter).publish_state(id(heizung_zustand) == 1);'
+                  - script.stop: heizung_schalten
+            - script.execute:
+                id: send_command_safe
+                cmd: 0xA1
+
+  # Verbindung weg oder Werte veraltet: alles als unbekannt melden
+  - id: daten_ungueltig
+    then:
+      - lambda: |-
+          id(daten_gueltig) = false;
+          id(daten_aktuell).publish_state(false);
+          id(heizung_an_sensor).invalidate_state();
+          id(zielwert).publish_state(NAN);
+          id(raumtemperatur).publish_state(NAN);
+          id(batteriespannung).publish_state(NAN);
+          id(schalentemperatur).publish_state(NAN);
+          id(betriebsmodus_text).publish_state("Unbekannt");
+          id(fehler_text).publish_state("Unbekannt");
+          id(heizung_status_text).publish_state("Keine Daten");
+
 interval:
+  # Kommt 30 s lang nichts von der Heizung, gelten die Werte als veraltet
+  - interval: 5s
+    then:
+      - if:
+          condition:
+            lambda: 'return id(daten_gueltig) && millis() - id(letzter_empfang) > 30000;'
+          then:
+            - script.execute: daten_ungueltig
+      # alten Umschaltbefehl nach 1 min vergessen (Schutz vor millis()-Überlauf)
+      - lambda: 'if (millis() - id(power_gesendet) > 60000) id(power_gesendet) = 0;'
+
   - interval: 5s
     then:
       - if:
@@ -154,6 +259,7 @@ ble_client:
     on_disconnect:
       - lambda: 'id(ble_verbunden) = false;'
       - logger.log: "BLE Getrennt"
+      - script.execute: daten_ungueltig
 
 text_sensor:
   - platform: template
@@ -164,10 +270,20 @@ text_sensor:
     name: "Heizungsstatus"
     id: heizung_status_text
 
+  - platform: template
+    name: "Fehler"
+    id: fehler_text
+    icon: "mdi:alert-circle-outline"
+
 binary_sensor:
   - platform: template
     name: "Heizung Status"
     id: heizung_an_sensor
+
+  - platform: template
+    name: "Daten aktuell"
+    id: daten_aktuell
+    device_class: connectivity
 
 sensor:
   - platform: template
@@ -209,22 +325,51 @@ sensor:
         uint8_t ziel = x[6];
         uint8_t betrieb_zustand = x[7];
         uint8_t spannung = x[9];
-        float raumtemp = x[11] / 2.2;
+        // Byte 11: Rohwert minus 30 (°C) bzw. minus 22 (°F), Byte 10 = Einheit.
+        // Zuordnung aus github.com/Spettacolo83/homeassistant-diesel-heater (MIT)
+        float raumtemp = (x[10] == 1) ? ((int) x[11] - 22 - 32) / 1.8f : (float) ((int) x[11] - 30);
         uint8_t schalentemp = x[13];
         
         const char* zustand_namen[] = {"Bereit", "Aufwärmen", "Selbsttest", "Zündung", "Heizen", "Herunterfahren"};
-        const char* strom_status = (strom == 0x00) ? "AUS" : (strom == 0x01) ? "EIN" : "Kühlphase";
+        // 0 = aus, 1 = heizt, 2 = Abkühlen, 4 = Lüften, 6 = Standby
+        const bool ist_aus = (strom == 0x00 || strom == 0x06);
+        const char* strom_status = ist_aus ? "AUS" : (strom == 0x01) ? "EIN" : (strom == 0x04) ? "Lüften" : "Kühlphase";
         
-        ESP_LOGW("BLE", "Strom: %s | Modus: %s | Ziel: %d", strom_status, modus_flag ? "Automatik" : "Manuell", ziel);
+        // Modus 0xFF bedeutet Störung, Byte 6 ist dann der Fehlercode
+        const bool stoerung = (modus_flag == 0xFF);
+        
+        ESP_LOGW("BLE", "Strom: %s (%d) | Modus: %d | Ziel/Fehler: %d", strom_status, strom, modus_flag, ziel);
+        
+        // Betriebszustand 5 = Herunterfahren zählt nicht mehr als "läuft"
+        id(heizung_zustand) = ist_aus ? 0 : (strom == 0x01 && betrieb_zustand != 5) ? 1 : 2;
+        id(letzter_empfang) = millis();
+        id(daten_gueltig) = true;
+        id(daten_aktuell).publish_state(true);
         
         id(heizung_an_sensor).publish_state(strom == 0x01);
-        id(heizung_schalter).publish_state(strom == 0x01);
-        id(aktueller_modus) = modus_flag;
-        id(zielwert).publish_state(ziel);
+        // Während eines Schaltvorgangs nicht zurückspringen
+        if (!id(heizung_schalten).is_running()) {
+          id(heizung_schalter).publish_state(id(heizung_zustand) == 1);
+        }
+        // Bei Störung Modus und Zielwert nicht überschreiben
+        if (!stoerung) {
+          id(aktueller_modus) = modus_flag;
+          id(zielwert).publish_state(ziel);
+          id(betriebsmodus_text).publish_state(modus_flag ? "Automatik" : "Manuell");
+        }
+        
+        const char* fehler_namen[] = {"E2 - Spannung", "E3 - Glühkerze", "E4 - Kraftstoffpumpe", "E5 - Übertemperatur",
+          "E6 - Gebläse", "E7 - Kommunikation", "E8 - Flammabriss", "E9 - Sensor", "E10 - Startfehler", "CO-Alarm"};
+        std::string fehler = "Kein Fehler";
+        if (stoerung && ziel >= 2 && ziel <= 11) {
+          fehler = fehler_namen[ziel - 2];
+        } else if (stoerung && ziel != 0) {
+          fehler = "Fehlercode " + std::to_string(ziel);
+        }
+        id(fehler_text).publish_state(fehler);
         id(raumtemperatur).publish_state(raumtemp);
         id(batteriespannung).publish_state(spannung);
         id(schalentemperatur).publish_state(schalentemp);
-        id(betriebsmodus_text).publish_state(modus_flag ? "Automatik" : "Manuell");
         
         std::string status_text = strom_status;
         if (strom == 0x01 && betrieb_zustand < 6) {
@@ -240,14 +385,15 @@ switch:
     id: heizung_schalter
     icon: "mdi:fire"
     optimistic: true
+    restore_mode: DISABLED   # beim Neustart des ESP nichts schalten
     turn_on_action:
       - script.execute:
-          id: send_command_safe
-          cmd: 0xA1
+          id: heizung_schalten
+          ein: true
     turn_off_action:
       - script.execute:
-          id: send_command_safe
-          cmd: 0xA1
+          id: heizung_schalten
+          ein: false
 
   - platform: template
     name: "Lüfter"
@@ -292,7 +438,7 @@ button:
     on_press:
       - if:
           condition:
-            lambda: 'return id(aktueller_modus) == 1;'
+            lambda: 'return id(daten_gueltig) && id(aktueller_modus) == 1;'
           then:
             - script.execute:
                 id: send_command_safe
@@ -304,7 +450,7 @@ button:
     on_press:
       - if:
           condition:
-            lambda: 'return id(aktueller_modus) == 1;'
+            lambda: 'return id(daten_gueltig) && id(aktueller_modus) == 1;'
           then:
             - script.execute:
                 id: send_command_safe
@@ -316,7 +462,7 @@ button:
     on_press:
       - if:
           condition:
-            lambda: 'return id(aktueller_modus) == 0;'
+            lambda: 'return id(daten_gueltig) && id(aktueller_modus) == 0;'
           then:
             - script.execute:
                 id: send_command_safe
@@ -328,7 +474,7 @@ button:
     on_press:
       - if:
           condition:
-            lambda: 'return id(aktueller_modus) == 0;'
+            lambda: 'return id(daten_gueltig) && id(aktueller_modus) == 0;'
           then:
             - script.execute:
                 id: send_command_safe
@@ -348,7 +494,7 @@ number:
     set_action:
       - if:
           condition:
-            lambda: 'return id(aktueller_modus) == 1 && (int)x != (int)id(zielwert).state;'
+            lambda: 'return id(daten_gueltig) && id(aktueller_modus) == 1 && (int)x != (int)id(zielwert).state;'
           then:
             - lambda: 'id(command_aktiv) = true;'
             - repeat:
@@ -377,7 +523,7 @@ number:
     set_action:
       - if:
           condition:
-            lambda: 'return id(aktueller_modus) == 0 && (int)x != (int)id(zielwert).state;'
+            lambda: 'return id(daten_gueltig) && id(aktueller_modus) == 0 && (int)x != (int)id(zielwert).state;'
           then:
             - lambda: 'id(command_aktiv) = true;'
             - repeat:
