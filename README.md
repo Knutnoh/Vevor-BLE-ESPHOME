@@ -65,14 +65,24 @@ Die Zuordnung der Raumtemperatur und der Fehlercodes stammt aus [homeassistant-d
 
 ## Installation
 
-1. YAML in dein ESPHome-Projekt übernehmen.  
-2. In den **Substitutions** anpassen:  
+1. YAML in dein ESPHome-Projekt übernehmen und in `secrets.yaml` `wifi_ssid` und `wifi_password` eintragen.
+2. Auf den ESP32 flashen. Eine MAC-Adresse musst du **nicht** eintragen.
+3. Hersteller-App schließen und in Home Assistant oder auf der Weboberfläche des ESP auf **"Heizung suchen"** drücken (dauert 30 s).
+4. Wird genau eine Heizung in der Nähe gefunden, wird sie übernommen. Sonst zeigt **"Heizung Suche"** eine Liste: die passende Nummer bei **"Heizung waehlen"** eintragen.
+5. **"Heizung Adresse"** zeigt die verwendete Adresse. Sie bleibt nach einem Neustart gespeichert, **"Heizung vergessen"** löscht sie.
 
-   ```yaml
-   substitutions:
-     name: bt-vevor-ble
-     friendly_name: Diesel_Standheizung
-     heater_mac: "XX:XX:XX:XX:XX:XX"   # MAC-Adresse eintragen
-     service_uuid: "0000fff0-0000-1000-8000-00805f9b34fb"
-     char_fff1_uuid: "0000fff1-0000-1000-8000-00805f9b34fb"
-     char_fff2_uuid: "0000fff2-0000-1000-8000-00805f9b34fb"
+⚠️ Stehen mehrere Heizungen in der Nähe (z. B. auf dem Campingplatz), prüfe, dass du deine erwischt hast. Zum Suchen nur die eigene mit Strom zu versorgen ist am sichersten.
+
+### Feste Adresse (optional)
+
+Wer die Adresse kennt, kann sie in den **Substitutions** eintragen:
+
+```yaml
+substitutions:
+  name: bt-vevor-ble
+  friendly_name: Diesel_Standheizung
+  heater_mac: "00:00:00:00:00:00"   # 00:... = per Knopfdruck suchen
+  service_uuid: "0000fff0-0000-1000-8000-00805f9b34fb"
+  char_fff1_uuid: "0000fff1-0000-1000-8000-00805f9b34fb"
+  char_fff2_uuid: "0000fff2-0000-1000-8000-00805f9b34fb"
+```

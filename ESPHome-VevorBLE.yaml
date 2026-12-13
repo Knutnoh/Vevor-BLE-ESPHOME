@@ -14,7 +14,7 @@
 
 substitutions:
   # WICHTIG: Hier deine BLE Heizungs-MAC-Adresse eintragen!
-  heater_mac: "XX:XX:XX:XX:XX:XX"  # <-- ANPASSEN!
+  heater_mac: "00:00:00:00:00:00"  # so lassen und "Heizung suchen" druecken
   
   # Optional: Gerätenamen anpassen
   name: bt-vevor-ble
@@ -30,6 +30,16 @@ esphome:
   name_add_mac_suffix: true  # Fügt automatisch MAC-Suffix hinzu für Eindeutigkeit
   friendly_name: ${friendly_name}
   min_version: 2025.9.3
+  on_boot:
+    priority: -100
+    then:
+      # Per Knopfdruck gefundene Heizung hat Vorrang vor heater_mac
+      - lambda: |-
+          if (id(heizung_adresse) != 0) {
+            id(heizung_ble).set_address(id(heizung_adresse));
+          } else if (id(heizung_ble).address_str()[0] == '\0') {
+            id(suche_text).publish_state("Keine Heizung eingerichtet - auf 'Heizung suchen' druecken");
+          }
   project:
     name: vevor.ble_heater
     version: "1.0"
@@ -56,6 +66,37 @@ esp32_ble_tracker:
     interval: 1100ms
     window: 1100ms
     active: true
+  # Nur während der Suche: Geräte merken, die wie eine Heizung aussehen
+  on_ble_advertise:
+    then:
+      - lambda: |-
+          if (!id(suche_aktiv)) return;
+          const std::string name = x.get_name().str();
+          bool passt = name.rfind("Heater", 0) == 0;
+          const auto fff0 = esp32_ble_tracker::ESPBTUUID::from_uint16(0xFFF0);
+          for (const auto &u : x.get_service_uuids()) {
+            if (u == fff0) passt = true;
+          }
+          const uint64_t adr = x.address_uint64();
+          for (size_t i = 0; i < id(fund_adressen).size(); i++) {
+            if (id(fund_adressen)[i] == adr) {
+              if (x.get_rssi() > id(fund_signal)[i]) id(fund_signal)[i] = x.get_rssi();
+              if (id(fund_namen)[i].empty()) id(fund_namen)[i] = name;
+              return;
+            }
+          }
+          char mac[18];
+          snprintf(mac, sizeof(mac), "%02X:%02X:%02X:%02X:%02X:%02X", (int) ((adr >> 40) & 0xFF), (int) ((adr >> 32) & 0xFF),
+                   (int) ((adr >> 24) & 0xFF), (int) ((adr >> 16) & 0xFF), (int) ((adr >> 8) & 0xFF), (int) (adr & 0xFF));
+          if (!passt) {
+            ESP_LOGD("Suche", "Anderes Geraet: %s '%s' %d dB", mac, name.c_str(), x.get_rssi());
+            return;
+          }
+          if (id(fund_adressen).size() >= 5) return;
+          ESP_LOGI("Suche", "Heizung gefunden: %s '%s' %d dB", mac, name.c_str(), x.get_rssi());
+          id(fund_adressen).push_back(adr);
+          id(fund_namen).push_back(name);
+          id(fund_signal).push_back(x.get_rssi());
 
 esp32:
   board: esp32dev
@@ -84,6 +125,20 @@ wifi:
     password: "12345678"
 
 globals:
+  # Per Suche gewählte Heizung, bleibt nach Neustart erhalten (0 = heater_mac verwenden)
+  - id: heizung_adresse
+    type: uint64_t
+    restore_value: true
+    initial_value: '0'
+  - id: suche_aktiv
+    type: bool
+    initial_value: 'false'
+  - id: fund_adressen
+    type: std::vector<uint64_t>
+  - id: fund_namen
+    type: std::vector<std::string>
+  - id: fund_signal
+    type: std::vector<int>
   - id: ble_verbunden
     type: bool
     initial_value: 'false'
@@ -122,6 +177,78 @@ globals:
     initial_value: 'false'
 
 script:
+  # Sucht 30 s lang nach Heizungen. Bei genau einem Treffer in der Nähe wird
+  # er übernommen, sonst wählt man per "Heizung waehlen" eine Nummer.
+  - id: heizung_suchen
+    mode: single
+    then:
+      - if:
+          condition:
+            lambda: 'return id(daten_gueltig) && id(heizung_zustand) != 0;'
+          then:
+            - lambda: 'id(suche_text).publish_state("Heizung laeuft noch - erst ausschalten");'
+            - script.stop: heizung_suchen
+      - script.stop: heizung_schalten
+      - lambda: |-
+          id(fund_adressen).clear();
+          id(fund_namen).clear();
+          id(fund_signal).clear();
+          id(heizung_ble).set_enabled(false);
+          id(suche_aktiv) = true;
+          id(suche_text).publish_state("Suche laeuft (30 s) ...");
+      - script.execute: daten_ungueltig
+      - delay: 30s
+      - lambda: |-
+          id(suche_aktiv) = false;
+          const size_t anzahl = id(fund_adressen).size();
+          // Ein einzelnes, schwaches Signal kann die Heizung des Nachbarn sein
+          if (anzahl == 1 && id(fund_signal)[0] >= -75) {
+            id(heizung_uebernehmen).execute(1);
+            return;
+          }
+          std::string text = "Keine Heizung gefunden. Hersteller-App schliessen und erneut suchen.";
+          if (anzahl > 0) {
+            text = "Nummer waehlen:";
+            for (size_t i = 0; i < anzahl; i++) {
+              const uint64_t adr = id(fund_adressen)[i];
+              char zeile[48];
+              snprintf(zeile, sizeof(zeile), " %d) %02X:%02X:%02X:%02X:%02X:%02X %ddB", (int) i + 1,
+                       (int) ((adr >> 40) & 0xFF), (int) ((adr >> 32) & 0xFF), (int) ((adr >> 24) & 0xFF),
+                       (int) ((adr >> 16) & 0xFF), (int) ((adr >> 8) & 0xFF), (int) (adr & 0xFF), id(fund_signal)[i]);
+              text += zeile;
+            }
+          }
+          id(suche_text).publish_state(text);
+          id(heizung_ble).set_enabled(true);
+
+  - id: heizung_uebernehmen
+    mode: restart
+    parameters:
+      nr: int
+    then:
+      - if:
+          condition:
+            lambda: |-
+              return (id(daten_gueltig) && id(heizung_zustand) != 0) ||
+                     nr < 1 || nr > (int) id(fund_adressen).size();
+          then:
+            - lambda: 'id(suche_text).publish_state("Nicht uebernommen: Nummer unbekannt oder Heizung laeuft");'
+            - script.stop: heizung_uebernehmen
+      - script.stop: heizung_schalten
+      # Erst trennen, dann die Adresse wechseln
+      - lambda: 'id(heizung_ble).set_enabled(false);'
+      - delay: 2s
+      - lambda: |-
+          id(heizung_adresse) = id(fund_adressen)[nr - 1];
+          id(heizung_ble).set_address(id(heizung_adresse));
+          id(power_gesendet) = 0;
+          id(suche_text).publish_state(std::string("Uebernommen: ") + id(heizung_ble).address_str());
+      - script.execute: daten_ungueltig
+      - delay: 2s
+      - lambda: |-
+          global_preferences->sync();
+          id(heizung_ble).set_enabled(true);
+
   - id: send_command_safe
     mode: queued        # Befehle nacheinander senden, keiner geht verloren
     max_runs: 10
@@ -262,6 +389,17 @@ ble_client:
       - script.execute: daten_ungueltig
 
 text_sensor:
+  - platform: template
+    name: "Heizung Suche"
+    id: suche_text
+    icon: "mdi:bluetooth-connect"
+
+  - platform: template
+    name: "Heizung Adresse"
+    icon: "mdi:identifier"
+    update_interval: 10s
+    lambda: 'return std::string(id(heizung_ble).address_str());'
+
   - platform: template
     name: "Betriebsmodus"
     id: betriebsmodus_text
@@ -425,6 +563,25 @@ switch:
 
 button:
   - platform: template
+    name: "Heizung suchen"
+    icon: "mdi:magnify"
+    on_press:
+      - script.execute: heizung_suchen
+
+  # Verwirft die gefundene Heizung, danach gilt wieder heater_mac
+  - platform: template
+    name: "Heizung vergessen"
+    icon: "mdi:link-off"
+    on_press:
+      - if:
+          condition:
+            lambda: 'return !(id(daten_gueltig) && id(heizung_zustand) != 0);'
+          then:
+            - lambda: 'id(heizung_adresse) = 0;'
+            - delay: 2s
+            - lambda: 'App.safe_reboot();'
+
+  - platform: template
     name: "Modus Wechseln"
     icon: "mdi:swap-horizontal"
     on_press:
@@ -481,6 +638,19 @@ button:
                 cmd: 0xA3
 
 number:
+  - platform: template
+    name: "Heizung waehlen"
+    icon: "mdi:format-list-numbered"
+    min_value: 1
+    max_value: 5
+    step: 1
+    mode: box
+    optimistic: false
+    set_action:
+      - script.execute:
+          id: heizung_uebernehmen
+          nr: !lambda 'return (int) x;'
+
   - platform: template
     name: "Zieltemperatur"
     id: temperatur_slider
