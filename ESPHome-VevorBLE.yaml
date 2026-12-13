@@ -456,6 +456,9 @@ sensor:
     characteristic_uuid: ${char_fff1_uuid}
     name: "BLE Rohdaten"
     notify: true
+    # Nicht aktiv auslesen: Die Heizung beantwortet Lesezugriffe nicht, nach 30 s
+    # wuerde die Verbindung getrennt. Die Werte kommen per Benachrichtigung.
+    update_interval: never
     lambda: |-
       if (x.size() >= 21 && x[0] == 0xAB && x[1] == 0xBA) {
         uint8_t strom = x[4];
